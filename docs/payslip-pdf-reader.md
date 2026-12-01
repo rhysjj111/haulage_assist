@@ -4,7 +4,8 @@ Upload a digital weekly management report from **Add Payslip → Import
 payslips**. The prototype reads section 4, suggests existing active drivers and
 shows an editable table beside the original PDF. **Save payslips** creates the
 selected entries together after repeating the checks. Uploading and editing
-alone do not change records. There is no document archive or database migration.
+alone do not change records. There is no document archive. The shared payroll-week
+uniqueness fix has a [separate database migration](payslip-week-uniqueness.md).
 
 ## Reviewing the prototype
 
@@ -184,17 +185,16 @@ cannot both add the same batch. The batch and exact-date legacy missing-payslip
 anomaly cleanup commit together; failures roll back the transaction. Owner
 reports detect the changed source records through their existing fingerprints.
 
-The repository's existing payslip uniqueness constraint uses a generated week
-number without a year and does not always agree with Saturday-Friday date
-ranges. This addition does not change that schema or historical data. The new
-importer checks actual dates, but a retained legacy constraint can still reject
-an otherwise valid batch (for example a clash with another year's week). That
-failure rolls back the whole batch and asks for a history review. Existing
-manual entry paths keep their existing constraints; importer locking is not a
-new universal uniqueness rule for those separate paths.
+The database enforces one payslip per driver and actual Saturday-start payroll
+week, including weeks spanning a year boundary. Corresponding weeks in different
+years can be recorded normally. Manual Add/Edit Payslip and the importer use
+this same rule. The legacy generated week-number column is retained for older
+application releases, but no longer determines uniqueness. See the
+[migration and recovery notes](payslip-week-uniqueness.md) for existing-data
+checks before deployment. Historical payslips and amounts are not rewritten.
 
 Optional PostgreSQL tests start their own disposable cluster on a private Unix
-socket, exercise the real generated column/constraint and check concurrent
+socket, exercise the real payroll-week unique index and check concurrent
 requests and transaction rollback. They never use a configured app database:
 
 ```bash

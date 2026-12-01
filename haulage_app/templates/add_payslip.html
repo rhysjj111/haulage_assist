@@ -25,7 +25,11 @@
     
         {% block entry_history_questions scoped %}
             <form  method="POST" class="modal-trigger" action="{{ url_for(type+'.edit_'+type, item_id=item.id, tab='history') }}">                                        
-                {{ macros[type]('edit', item, drivers, f) }}                                        
+                {% if edit_values is defined and edit_values is not none and item.id == item_id %}
+                    {{ macros[type]('add', edit_values, edit_drivers, f) }}
+                {% else %}
+                    {{ macros[type]('edit', item, drivers, f) }}
+                {% endif %}
             </form>
         {% endblock %}
 
