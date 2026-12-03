@@ -140,10 +140,18 @@ python3 run.py
 ```
 
 This update needs that setup command even on an existing preview: it safely
-widens the recognised owner-review decision constraint to allow the new saved
-decisions. It retains existing rows and explanations. If the existing constraint
-is missing or unrecognised, setup stops without changing it. It does not stamp
-or replay the migration chain.
+widens the recognised owner-review decision constraint and applies the payroll
+week uniqueness fix to the known old review schema. Existing rows and
+explanations are retained. Unknown or mixed constraints stop setup, with its
+transaction rolled back. The setup does not stamp or replay the migration chain;
+do not use production `flask db upgrade` commands on this unstamped preview.
+
+Older sample databases can contain a deliberate pair of payslips in one payroll
+week. The new rule cannot be installed until those records have been reviewed.
+If setup lists duplicate payslip IDs, review them in Payslip Entry History,
+resolve the duplicate explicitly, then run setup again. It never deletes or
+combines payslips automatically. New preview samples contain one payslip per
+driver/week while retaining examples of missing and questionable entries.
 
 The setup keeps existing records and edits. It can remove the original demo's
 empty weekend Absent entries only when it recognises the synthetic fixture and

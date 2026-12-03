@@ -225,6 +225,9 @@ class OwnerMigrationPostgresTests(unittest.TestCase):
             with engine.begin() as connection:
                 db.metadata.create_all(connection)
                 setup_review.seed_review_data(connection, db.metadata.tables, today=date(2026, 10, 21))
+                # Simulate a pre-fix, unstamped Codespace without altering rows.
+                connection.execute(text("DROP INDEX _driver_payroll_week_payslip_ux"))
+                connection.execute(text("ALTER TABLE payslip ADD CONSTRAINT _driver_week_payslip_uc UNIQUE (driver_id, week_number_mtf)"))
                 connection.execute(text("ALTER TABLE owner_issue_verification DROP CONSTRAINT ck_owner_issue_decision"))
                 connection.execute(text("ALTER TABLE owner_issue_verification ADD CONSTRAINT ck_owner_issue_decision CHECK (decision IN ('verified','confirmed_zero','note'))"))
                 connection.execute(text("UPDATE job SET earned=77777 WHERE id=1"))
@@ -255,6 +258,10 @@ class OwnerMigrationPostgresTests(unittest.TestCase):
                 result = setup_review.setup_review_database(connection, db.metadata, today=date(2026, 11, 21))
                 self.assertFalse(result["seeded"])
                 self.assertFalse(result["issue_decisions_updated"])
+                self.assertTrue(result["payslip_week_rule_updated"])
+                self.assertFalse(setup_review.update_review_payslip_week_rule(connection))
+                self.assertNotIn("_driver_week_payslip_uc", {item["name"] for item in inspect(connection).get_unique_constraints("payslip")})
+                self.assertIn("_driver_payroll_week_payslip_ux", {item["name"] for item in inspect(connection).get_indexes("payslip")})
                 for decision in ("dismissed", "awaiting_invoice"):
                     connection.execute(text("""INSERT INTO owner_issue_verification
                         (week_start,scope_key,decision,note,source_fingerprint)
@@ -264,5 +271,69 @@ class OwnerMigrationPostgresTests(unittest.TestCase):
             after = contents()
             self.assertEqual({key: value for key, value in before.items() if key != "owner_issue_verification"},
                              {key: value for key, value in after.items() if key != "owner_issue_verification"})
+        finally:
+            engine.dispose()
+
+    def test_existing_codespace_duplicate_payroll_aborts_without_changes(self):
+        from owner_test_support import db
+        from tools import setup_review
+
+        self.command("createdb", "-h", str(self.socket), "-p", "55438", "owner_test_payroll_conflict")
+        engine = create_engine(f"postgresql:///owner_test_payroll_conflict?host={self.socket}&port=55438")
+        try:
+            with engine.begin() as connection:
+                db.metadata.create_all(connection)
+                periods = setup_review.seed_review_data(connection, db.metadata.tables, today=date(2026, 10, 21))
+                connection.execute(text("DROP INDEX _driver_payroll_week_payslip_ux"))
+                connection.execute(text("ALTER TABLE payslip ADD CONSTRAINT _driver_week_payslip_uc UNIQUE (driver_id, week_number_mtf)"))
+                connection.execute(text("""INSERT INTO payslip
+                    (date, driver_id, day_id, total_wage, total_cost_to_employer)
+                    VALUES (:date, 3, NULL, 70000, 79600)"""), {"date": periods["first_week"]})
+                connection.execute(text("ALTER TABLE owner_issue_verification DROP CONSTRAINT ck_owner_issue_decision"))
+                connection.execute(text("ALTER TABLE owner_issue_verification ADD CONSTRAINT ck_owner_issue_decision CHECK (decision IN ('verified','confirmed_zero','note'))"))
+            with engine.connect() as connection:
+                before = [tuple(row) for row in connection.execute(text("SELECT * FROM payslip ORDER BY id"))]
+            with self.assertRaisesRegex(RuntimeError, "same Saturday-Friday week"), engine.begin() as connection:
+                setup_review.setup_review_database(connection, db.metadata, today=date(2026, 11, 21))
+            with engine.connect() as connection:
+                self.assertEqual([tuple(row) for row in connection.execute(text("SELECT * FROM payslip ORDER BY id"))], before)
+                inspector = inspect(connection)
+                self.assertIn("_driver_week_payslip_uc", {item["name"] for item in inspector.get_unique_constraints("payslip")})
+                self.assertNotIn("_driver_payroll_week_payslip_ux", {item["name"] for item in inspector.get_indexes("payslip")})
+                decisions = inspector.get_check_constraints("owner_issue_verification")
+                expression = next(item["sqltext"] for item in decisions if item["name"] == "ck_owner_issue_decision")
+                self.assertNotIn("dismissed", expression)
+                self.assertNotIn("alembic_version", inspector.get_table_names())
+        finally:
+            engine.dispose()
+
+    def test_existing_codespace_rejects_unknown_or_mixed_payroll_rules(self):
+        from owner_test_support import db
+        from tools import setup_review
+
+        self.command("createdb", "-h", str(self.socket), "-p", "55438", "owner_test_payroll_unknown")
+        engine = create_engine(f"postgresql:///owner_test_payroll_unknown?host={self.socket}&port=55438")
+        try:
+            with engine.begin() as connection:
+                db.metadata.create_all(connection)
+                setup_review.seed_review_data(connection, db.metadata.tables, today=date(2026, 10, 21))
+            variants = (
+                ("(driver_id, date)", False),
+                ("(driver_id, (date - ((EXTRACT(DOW FROM date)::integer + 1) % 7))) WHERE driver_id=1", False),
+                ("(driver_id, (date - ((EXTRACT(DOW FROM date)::integer + 1) % 7)))", True),
+            )
+            for expression, mixed in variants:
+                with self.subTest(expression=expression, mixed=mixed):
+                    with engine.begin() as connection:
+                        connection.execute(text("DROP INDEX _driver_payroll_week_payslip_ux"))
+                        connection.execute(text("CREATE UNIQUE INDEX _driver_payroll_week_payslip_ux ON payslip " + expression))
+                        if mixed:
+                            connection.execute(text("ALTER TABLE payslip ADD CONSTRAINT _driver_week_payslip_uc UNIQUE (driver_id, week_number_mtf)"))
+                        before = [tuple(row) for row in connection.execute(text("SELECT * FROM payslip ORDER BY id"))]
+                    with self.assertRaisesRegex(RuntimeError, "payslip uniqueness is incompatible"), engine.begin() as connection:
+                        setup_review.setup_review_database(connection, db.metadata, today=date(2026, 11, 21))
+                    with engine.connect() as connection:
+                        self.assertEqual([tuple(row) for row in connection.execute(text("SELECT * FROM payslip ORDER BY id"))], before)
+                        self.assertNotIn("alembic_version", inspect(connection).get_table_names())
         finally:
             engine.dispose()

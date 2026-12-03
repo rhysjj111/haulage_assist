@@ -8,7 +8,7 @@ from typing_extensions import Annotated
 from typing import List, Optional
 from sqlalchemy.orm import validates, Mapped, mapped_column, relationship
 from sqlalchemy.ext.hybrid import hybrid_property
-from sqlalchemy import String, ForeignKey, Integer, DateTime, Date, func, Computed
+from sqlalchemy import String, ForeignKey, Integer, DateTime, Date, func, Computed, text
 
 str50 = Annotated[str, mapped_column(String(50))]
 tstamp = Annotated[datetime.datetime, mapped_column(DateTime, server_default=func.now(), nullable=True)]
@@ -516,10 +516,12 @@ class Payslip(db.Model):
     day: Mapped["Day"] = relationship(back_populates="payslip_entries")
 
     __table_args__ = (
-        db.UniqueConstraint(
+        # A Saturday date identifies the same payroll week across New Year.
+        db.Index(
+            '_driver_payroll_week_payslip_ux',
             'driver_id',
-            'week_number_mtf',
-            name='_driver_week_payslip_uc'
+            text('(date - ((EXTRACT(DOW FROM date)::integer + 1) % 7))'),
+            unique=True,
         ),
     )
 

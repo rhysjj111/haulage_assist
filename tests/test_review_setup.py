@@ -137,6 +137,8 @@ class ReviewTargetSafetyTests(unittest.TestCase):
              "All records and edits were preserved"),
             (dict(seeded=False, sample_weekends_removed=0, sample_weekends_cleanup_skipped=False,
                   issue_decisions_updated=True), "Updated the review decision options"),
+            (dict(seeded=False, sample_weekends_removed=0, sample_weekends_cleanup_skipped=False,
+                  payslip_week_rule_updated=True), "Updated the review payroll-week rule"),
         )
         imported_module = ModuleType("haulage_app")
         imported_module.app = SimpleNamespace(
@@ -341,11 +343,19 @@ class ReviewSampleDataTests(OwnerTestCase):
         finally:
             engine.dispose()
 
-    def test_first_sample_week_supports_duplicate_payroll_review(self):
+    def test_sample_payroll_has_one_payslip_per_driver_and_actual_week(self):
+        from haulage_app.owner_analysis.dates import payroll_week_start
+
         self.seed()
+        entries = db.session.execute(select(Payslip.driver_id, Payslip.date)).all()
+        keys = [(entry.driver_id, payroll_week_start(entry.date)) for entry in entries]
+        self.assertEqual(len(keys), len(set(keys)))
         first = setup_review.review_dates(self.today)["first_week"]
+        first_entries = [entry for entry in entries if payroll_week_start(entry.date) == first]
+        self.assertEqual(len(first_entries), 4)
+        self.assertTrue(all(entry.date == first + timedelta(days=6) for entry in first_entries))
         report = calculate_weekly_report(first, as_of=self.today)
-        self.assertTrue(any(issue["code"] == "multiple_payslips" for issue in report["issues"]))
+        self.assertFalse(any(issue["code"] == "multiple_payslips" for issue in report["issues"]))
 
     def test_current_sample_week_is_partial_and_future_purchases_do_not_enter_totals(self):
         self.seed()

@@ -6,8 +6,8 @@ PAYSLIP_TEST_POSTGRES_BIN=/path/to/postgresql/bin python -m unittest discover \
 The cluster listens only on its private Unix socket. Configured database URLs
 and PG connection settings are never used. Each case imports the real app in a
 separate process, avoiding the SQLite app already imported by other tests. This
-exercises current model DDL, including the generated payroll week and retained
-yearless unique constraint; it is not a migration rehearsal.
+exercises current model DDL, including the retained legacy week number and the
+unique index on the true Saturday payroll-week date; it is not a migration rehearsal.
 """
 
 import os
@@ -94,10 +94,16 @@ class PayslipPDFSavePostgresTests(unittest.TestCase):
     def test_existing_saturday_is_detected_by_dates_despite_different_generated_week(self):
         self.run_case()
 
-    def test_yearless_legacy_constraint_conflict_rolls_back_entire_batch(self):
+    def test_matching_week_number_in_previous_year_does_not_block_new_batch(self):
         self.run_case()
 
     def test_later_row_database_failure_rolls_back_first_insert(self):
+        self.run_case()
+
+    def test_manual_add_accepts_previous_year_and_identifies_real_week_duplicate(self):
+        self.run_case()
+
+    def test_manual_edit_allows_itself_but_rejects_another_payslips_week(self):
         self.run_case()
 
 
@@ -227,8 +233,15 @@ def _run_worker(case, cluster_root, database):
             columns = {column["name"]: column for column in inspect(self.engine).get_columns("payslip")}
             self.assertTrue(columns["week_number_mtf"]["computed"]["persisted"])
             constraints = inspect(self.engine).get_unique_constraints("payslip")
-            self.assertIn({"driver_id", "week_number_mtf"},
-                          [set(item["column_names"]) for item in constraints])
+            self.assertNotIn("_driver_week_payslip_uc", [item["name"] for item in constraints])
+            indexes = {item["name"]: item for item in inspect(self.engine).get_indexes("payslip")}
+            self.assertTrue(indexes["_driver_payroll_week_payslip_ux"]["unique"])
+            with self.engine.connect() as connection:
+                definition = connection.execute(text("""SELECT pg_get_indexdef(indexrelid)
+                    FROM pg_index WHERE indexrelid = '_driver_payroll_week_payslip_ux'::regclass
+                    """)).scalar_one()
+            self.assertIn("driver_id", definition)
+            self.assertIn("date", definition)
 
         def test_retry_returns_review_conflict_and_preserves_original_rows(self):
             self.assertEqual(self.post()[0], 201)
@@ -301,13 +314,26 @@ def _run_worker(case, cluster_root, database):
             self.assertNotIn("INSERT", str(result[1]))
             self.assertNotIn("constraint", str(result[1]))
 
-        def test_yearless_legacy_constraint_conflict_rolls_back_entire_batch(self):
+        def test_matching_week_number_in_previous_year_does_not_block_new_batch(self):
             existing_id = self.add_existing(2, date(2025, 9, 26))
             with self.engine.connect() as connection:
                 generated = connection.execute(select(Payslip.week_number_mtf)
                                                .where(Payslip.id == existing_id)).scalar_one()
             self.assertEqual(generated, 39)
-            self.assert_database_failure_rolls_back_first_insert()
+            before = self.snapshot()
+            status, result = self.post()
+            self.assertEqual(status, 201, result)
+            self.assertEqual(result["saved_count"], 2)
+            after = self.snapshot()
+            self.assertEqual({key: rows for key, rows in before.items() if key != "payslip"},
+                             {key: rows for key, rows in after.items() if key != "payslip"})
+            with self.engine.connect() as connection:
+                rows = connection.execute(select(Payslip.id, Payslip.date, Payslip.total_wage)
+                    .where(Payslip.driver_id == 2).order_by(Payslip.date)).all()
+            self.assertEqual([tuple(row) for row in rows], [
+                (existing_id, date(2025, 9, 26), 54321),
+                (result["payslips"][1]["id"], self.friday, 80120),
+            ])
 
         def test_later_row_database_failure_rolls_back_first_insert(self):
             with self.engine.begin() as connection:
@@ -319,6 +345,52 @@ def _run_worker(case, cluster_root, database):
             payload = self.payload()
             payload["rows"][1]["total_cost_to_employer"] = "923.96"
             self.assertEqual(self.post(payload)[0], 201)
+
+        def test_manual_add_accepts_previous_year_and_identifies_real_week_duplicate(self):
+            old_id = self.add_existing(1, date(2025, 9, 26))
+            client = app.test_client()
+            form = {"date": "25/09/2026", "driver_id": "1",
+                    "total_wage": "615.37", "total_cost_to_employer": "706.38"}
+            response = client.post("/payslip/add_payslip/0/entry", data=form)
+            self.assertEqual(response.status_code, 302, response.get_data(as_text=True))
+            with self.engine.connect() as connection:
+                rows = connection.execute(select(Payslip.id, Payslip.date, Payslip.day_id,
+                    Payslip.total_wage, Payslip.total_cost_to_employer)
+                    .where(Payslip.driver_id == 1).order_by(Payslip.date)).all()
+            new_id = rows[1].id
+            self.assertEqual([tuple(row) for row in rows], [
+                (old_id, date(2025, 9, 26), None, 54321, 65432),
+                (new_id, self.friday, 11, 61537, 70638),
+            ])
+            before = self.snapshot()
+            response = client.post("/payslip/add_payslip/0/entry", data={**form, "date": "19/09/2026"})
+            self.assertEqual(response.status_code, 200)
+            body = response.get_data(as_text=True)
+            self.assertIn("A payslip is already recorded for Driver1 Disposable on 25/09/2026", body)
+            self.assertIn(f'href="/payslip/add_payslip/{new_id}/edit"', body)
+            self.assertEqual(self.snapshot(), before)
+
+        def test_manual_edit_allows_itself_but_rejects_another_payslips_week(self):
+            other_id = self.add_existing(1, date(2026, 9, 18))
+            entry_id = self.add_existing(1, self.friday)
+            client = app.test_client()
+            form = {"date": "25/09/2026", "driver_id": "1",
+                    "total_wage": "777.77", "total_cost_to_employer": "888.88"}
+            response = client.post(f"/payslip/edit_payslip/{entry_id}", data=form)
+            self.assertEqual(response.status_code, 302, response.get_data(as_text=True))
+            with self.engine.connect() as connection:
+                row = connection.execute(select(Payslip.id, Payslip.date,
+                    Payslip.total_wage, Payslip.total_cost_to_employer)
+                    .where(Payslip.id == entry_id)).one()
+            self.assertEqual(tuple(row), (entry_id, self.friday, 77777, 88888))
+            before = self.snapshot()
+            response = client.post(f"/payslip/edit_payslip/{entry_id}",
+                                   data={**form, "date": "18/09/2026"})
+            self.assertEqual(response.status_code, 200)
+            body = response.get_data(as_text=True)
+            self.assertIn("A payslip is already recorded for Driver1 Disposable on 18/09/2026", body)
+            self.assertIn(f'href="/payslip/add_payslip/{other_id}/edit"', body)
+            self.assertEqual(self.snapshot(), before)
 
     result = unittest.TextTestRunner(verbosity=2).run(SaveCases(case))
     raise SystemExit(0 if result.wasSuccessful() else 1)

@@ -8,6 +8,7 @@ reset, migration-stamping or production mode.
 """
 
 from datetime import date, datetime, timedelta
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -166,12 +167,6 @@ def seed_review_data(connection, tables, *, today):
                 add("payslip", date=cursor + timedelta(days=6), day_id=None,
                     driver_id=driver_id, total_wage=65000 + index * 2500,
                     total_cost_to_employer=74000 + index * 2800)
-                if cursor == periods["first_week"] and index == 2:
-                    # Saturday and Friday have different generated legacy week
-                    # values but are the same owner-report payroll week. The
-                    # first seeded week avoids collisions with an earlier slip.
-                    add("payslip", date=cursor, day_id=None, driver_id=driver_id,
-                        total_wage=70000, total_cost_to_employer=79600)
         cursor += timedelta(days=7)
 
     return dict(seeded=True, **periods, driver_ids=driver_ids, truck_ids=truck_ids)
@@ -286,10 +281,12 @@ def setup_review_database(connection, metadata, *, today):
             if set(table.columns.keys()) - columns:
                 raise RuntimeError(f"Existing review table {table.name} has an incompatible schema; no changes made.")
         decisions_updated = update_review_issue_decisions(connection)
+        payslip_week_updated = update_review_payslip_week_rule(connection)
         cleanup = clean_legacy_sample_weekends(connection, metadata.tables)
         return dict(seeded=False, sample_weekends_removed=cleanup["removed"],
                     sample_weekends_cleanup_skipped=not cleanup["recognised"],
-                    issue_decisions_updated=decisions_updated)
+                    issue_decisions_updated=decisions_updated,
+                    payslip_week_rule_updated=payslip_week_updated)
     metadata.create_all(bind=connection)
     return seed_review_data(connection, metadata.tables, today=today)
 
@@ -336,6 +333,52 @@ def update_review_issue_decisions(connection):
     return True
 
 
+def update_review_payslip_week_rule(connection):
+    """Apply only the frozen payroll fix to a known, unstamped review schema.
+
+    Fresh previews already have the new index through model metadata. Existing
+    previews must have exactly the known old constraint before its migration
+    can run; unknown, mixed or partial rules are left for explicit review.
+    """
+    if connection.dialect.name != "postgresql":
+        return False
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    from sqlalchemy import inspect
+
+    inspector = inspect(connection)
+    legacy = [item for item in inspector.get_unique_constraints("payslip")
+              if item["name"] == "_driver_week_payslip_uc"]
+    current = [item for item in inspector.get_indexes("payslip")
+               if item["name"] == "_driver_payroll_week_payslip_ux"]
+    if not legacy and len(current) == 1:
+        index = current[0]
+        expressions = index.get("expressions", [])
+        # Only whitespace and case differ between these two known deparses;
+        # retain parentheses and operators so a different rule is not accepted.
+        known = {
+            "(date-((extract(dowfromdate)::integer+1)%7))",
+            "(date-(extract(dowfromdate)::integer+1)%7)",
+        }
+        expression = re.sub(r"\s+", "", expressions[-1].lower()) if expressions else ""
+        options = index.get("dialect_options", {})
+        if (index.get("unique") and index.get("column_names") == ["driver_id", None]
+                and expression in known and not index.get("include_columns")
+                and not options.get("postgresql_where")
+                and options.get("postgresql_using", "btree") == "btree"):
+            return False
+    elif (len(legacy) == 1 and not current
+          and legacy[0]["column_names"] == ["driver_id", "week_number_mtf"]):
+        path = ROOT / "migrations" / "versions" / "e6f4b7a291c0_use_actual_payroll_week_for_payslips.py"
+        spec = importlib.util.spec_from_file_location("review_payslip_week_migration", path)
+        migration = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(migration)
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.upgrade()
+        return True
+    raise RuntimeError("Existing review payslip uniqueness is incompatible; no payroll changes made.")
+
+
 def main():
     # Do not move application imports above this check: the app imports env.py
     # and selects its database at import time.
@@ -360,6 +403,8 @@ def main():
             print("Review database already exists; it was not reseeded.")
             if result.get("issue_decisions_updated"):
                 print("Updated the review decision options; existing notes, records and edits were preserved.")
+            if result.get("payslip_week_rule_updated"):
+                print("Updated the review payroll-week rule; existing payslips and amounts were preserved.")
             if result["sample_weekends_removed"]:
                 print(f"Removed {result['sample_weekends_removed']} unchanged synthetic weekend absences from the original sample data.")
                 print("All other records and edits were preserved.")
@@ -374,7 +419,6 @@ def main():
         print(f"  /owner-analysis?week_start={result['clean_week']}")
         print(f"Checks to practise: {result['issue_week']} to {result['issue_week'] + timedelta(days=6)}")
         print(f"  /owner-analysis/checks?week_start={result['issue_week']}")
-        print(f"Duplicate payslip example: /owner-analysis/checks?week_start={result['first_week']}")
         print(f"Previous month: /owner-analysis/monthly?month={result['previous_month']:%Y-%m}")
         print(f"Current partial week: /owner-analysis?week_start={result['current_week']}")
         print("Start the preview: python3 run.py")
